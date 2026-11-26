@@ -192,20 +192,22 @@ jobs:
             | psql "$ADMIN_DSN"
           export DATABASE_URL="postgres://pgseal_ro:RoPass!E2E99@127.0.0.1:5432/pgseal_e2e?sslmode=disable"
 
-          # 3. Doctor attestation MUST pass with 0 select_privileged_tables
-          /tmp/pgseal doctor --format json | tee /tmp/e2e_doctor.json
-          grep -q '"select_privileged_tables": 0' /tmp/e2e_doctor.json
+          # 3. Doctor attestation MUST pass with 0 select_privileged_tables & valid JSON on stdout
+          /tmp/pgseal doctor --format json > /tmp/e2e_doctor.json
+          cat /tmp/e2e_doctor.json
+          jq -e '.attestation.select_privileged_tables == 0 and .attestation.read_only_tx == true' /tmp/e2e_doctor.json
 
           # 4. Snapshot baseline (exit 0) & re-diff clean (exit 0)
           /tmp/pgseal snapshot --out /tmp/schema.lock.json
-          /tmp/pgseal diff --baseline /tmp/schema.lock.json --live --format text | tee /tmp/e2e_clean.txt
+          /tmp/pgseal diff --baseline /tmp/schema.lock.json --live --format text > /tmp/e2e_clean.txt
+          cat /tmp/e2e_clean.txt
 
           # 5. Live RLS regression + BREAKING column drop -> MUST exit 2 and catch BOTH!
           psql "$ADMIN_DSN" -c "ALTER TABLE public.invoices DISABLE ROW LEVEL SECURITY; ALTER TABLE public.invoices DROP COLUMN amount_cents;"
           set +e
-          /tmp/pgseal diff --baseline /tmp/schema.lock.json --live --format md > /tmp/e2e_drift.md 2>&1
+          /tmp/pgseal diff --baseline /tmp/schema.lock.json --live --format md > /tmp/e2e_drift.md
           DIFF_RC=$?
-          /tmp/pgseal rls --baseline /tmp/schema.lock.json --live --format text > /tmp/e2e_rls.txt 2>&1
+          /tmp/pgseal rls --baseline /tmp/schema.lock.json --live --format text > /tmp/e2e_rls.txt
           RLS_RC=$?
           set -e
           echo "DIFF_RC=$DIFF_RC RLS_RC=$RLS_RC"
@@ -216,7 +218,8 @@ jobs:
           grep -q "RLS-001" /tmp/e2e_rls.txt
 
           # 6. Watch cold-start run through PgBouncer transaction pooler (exit 0)
-          DATABASE_URL="$POOLER_DSN" /tmp/pgseal watch --state /tmp/watch.json.gz --format text | tee /tmp/e2e_watch.txt
+          DATABASE_URL="$POOLER_DSN" /tmp/pgseal watch --state /tmp/watch.json.gz --format text > /tmp/e2e_watch.txt
+          cat /tmp/e2e_watch.txt
 
           # 7. Secret-leak audit across all generated artifacts
           if grep -rnE "RoPass!E2E99|S3cr3tCI!Password99" /tmp/e2e_doctor.json /tmp/schema.lock.json /tmp/e2e_clean.txt /tmp/e2e_drift.md /tmp/e2e_rls.txt /tmp/e2e_watch.txt; then

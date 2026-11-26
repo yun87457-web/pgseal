@@ -226,16 +226,18 @@ func Main(args []string, env map[string]string, stdin io.Reader, stdout, stderr 
 	isGHA := strings.EqualFold(env["GITHUB_ACTIONS"], "true")
 	if dsn != "" {
 		if isGHA {
-			emitGHAAddMask(stdout, dsn)
+			// Emit ::add-mask:: to stderr ONLY so redirected stdout (JSON/MD reports & PR comments)
+			// never receives raw secrets or corrupted output.
+			emitGHAAddMask(stderr, dsn)
 			if pw := extractDSNPassword(dsn); pw != "" {
-				emitGHAAddMask(stdout, pw)
+				emitGHAAddMask(stderr, pw)
 			}
 		}
 		reg.RegisterDSN(dsn)
 	}
 	if webhookURL != "" {
 		if isGHA {
-			emitGHAAddMask(stdout, webhookURL)
+			emitGHAAddMask(stderr, webhookURL)
 		}
 		reg.Register(webhookURL)
 	}

@@ -100,24 +100,27 @@ func TestMainCommandsAndAddMask(t *testing.T) {
 			},
 		}
 
-		// Without GITHUB_ACTIONS=true: MUST NOT emit ::add-mask::
+		// Without GITHUB_ACTIONS=true: MUST NOT emit ::add-mask:: anywhere
 		var out1, err1 bytes.Buffer
 		code := Main([]string{"doctor", "--dsn", dsn}, map[string]string{}, nil, &out1, &err1, deps)
 		if code != ExitOK {
 			t.Fatalf("doctor without GHA failed: code=%d err=%s", code, err1.String())
 		}
-		if strings.Contains(out1.String(), "::add-mask::") {
-			t.Fatalf("must not emit ::add-mask:: outside GitHub Actions:\n%s", out1.String())
+		if strings.Contains(out1.String(), "::add-mask::") || strings.Contains(err1.String(), "::add-mask::") {
+			t.Fatalf("must not emit ::add-mask:: outside GitHub Actions:\nout=%s\nerr=%s", out1.String(), err1.String())
 		}
 
-		// With GITHUB_ACTIONS=true: MUST emit ::add-mask::
+		// With GITHUB_ACTIONS=true: MUST emit ::add-mask:: on stderr ONLY (never polluting stdout!)
 		var out2, err2 bytes.Buffer
 		code = Main([]string{"doctor", "--dsn", dsn}, map[string]string{"GITHUB_ACTIONS": "true"}, nil, &out2, &err2, deps)
 		if code != ExitOK {
 			t.Fatalf("doctor with GHA failed: code=%d err=%s", code, err2.String())
 		}
-		if !strings.Contains(out2.String(), "::add-mask::"+dsn) || !strings.Contains(out2.String(), "::add-mask::TopSecretPW99") {
-			t.Fatalf("expected ::add-mask:: lines in GHA output:\n%s", out2.String())
+		if strings.Contains(out2.String(), "::add-mask::") || strings.Contains(out2.String(), "TopSecretPW99") {
+			t.Fatalf("secret or ::add-mask:: leaked into stdout:\n%s", out2.String())
+		}
+		if !strings.Contains(err2.String(), "::add-mask::"+dsn) || !strings.Contains(err2.String(), "::add-mask::TopSecretPW99") {
+			t.Fatalf("expected ::add-mask:: lines on GHA stderr:\n%s", err2.String())
 		}
 	})
 
