@@ -117,3 +117,110 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
+
+  e2e-cli:
+    name: Live CLI E2E (Doctor, Snapshot, RLS Toggle, Drift, Watch, Leak Check)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: S3cr3tCI!Password99
+          POSTGRES_DB: pgseal_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d pgseal_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache: true
+
+      - name: Build static pgseal binary
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/pgseal ./cmd/pgseal
+
+      - name: Start PgBouncer (transaction mode)
+        run: |
+          docker run -d --name pgbouncer-e2e --network host \
+            -e DB_HOST=127.0.0.1 \
+            -e DB_PORT=5432 \
+            -e DB_USER=postgres \
+            -e DB_PASSWORD=S3cr3tCI!Password99 \
+            -e DB_NAME=pgseal_e2e \
+            -e LISTEN_PORT=6432 \
+            -e POOL_MODE=transaction \
+            -e AUTH_TYPE=plain \
+            -e IGNORE_STARTUP_PARAMETERS=extra_float_digits \
+            edoburu/pgbouncer:latest
+          for i in $(seq 1 15); do
+            if nc -z 127.0.0.1 6432; then break; fi
+            sleep 1
+          done
+
+      - name: Run full live CLI workflow & secret-leak audit
+        env:
+          ADMIN_DSN: postgres://postgres:S3cr3tCI!Password99@127.0.0.1:5432/pgseal_e2e?sslmode=disable
+          POOLER_DSN: postgres://postgres:S3cr3tCI!Password99@127.0.0.1:6432/pgseal_e2e?sslmode=disable
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
+
+          # 1. Seed realistic Supabase-like public table with RLS + anon/authenticated roles
+          psql "$ADMIN_DSN" <<'SQL'
+          DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+          DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+          CREATE TABLE public.invoices (
+            id bigint generated always as identity primary key,
+            owner_id uuid not null,
+            amount_cents int not null
+          );
+          GRANT SELECT, INSERT ON public.invoices TO anon, authenticated;
+          ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+          CREATE POLICY owner_read ON public.invoices FOR SELECT TO authenticated USING (owner_id = current_setting('app.uid', true)::uuid);
+          INSERT INTO public.invoices (owner_id, amount_cents) VALUES ('00000000-0000-0000-0000-000000000001', 4900);
+          SQL
+
+          # 2. Create least-privilege role from pgseal init output (with strong password)
+          /tmp/pgseal init --role pgseal_ro --db pgseal_e2e \
+            | sed "s/CHANGE_ME_STRONG_RANDOM/RoPass!E2E99/" \
+            | psql "$ADMIN_DSN"
+          export DATABASE_URL="postgres://pgseal_ro:RoPass!E2E99@127.0.0.1:5432/pgseal_e2e?sslmode=disable"
+
+          # 3. Doctor attestation MUST pass with 0 select_privileged_tables
+          /tmp/pgseal doctor --format json | tee /tmp/e2e_doctor.json
+          grep -q '"select_privileged_tables": 0' /tmp/e2e_doctor.json
+
+          # 4. Snapshot baseline (exit 0) & re-diff clean (exit 0)
+          /tmp/pgseal snapshot --out /tmp/schema.lock.json
+          /tmp/pgseal diff --baseline /tmp/schema.lock.json --live --format text | tee /tmp/e2e_clean.txt
+
+          # 5. Live RLS regression + BREAKING column drop -> MUST exit 2 and catch BOTH!
+          psql "$ADMIN_DSN" -c "ALTER TABLE public.invoices DISABLE ROW LEVEL SECURITY; ALTER TABLE public.invoices DROP COLUMN amount_cents;"
+          set +e
+          /tmp/pgseal diff --baseline /tmp/schema.lock.json --live --format md > /tmp/e2e_drift.md 2>&1
+          DIFF_RC=$?
+          /tmp/pgseal rls --baseline /tmp/schema.lock.json --live --format text > /tmp/e2e_rls.txt 2>&1
+          RLS_RC=$?
+          set -e
+          echo "DIFF_RC=$DIFF_RC RLS_RC=$RLS_RC"
+          cat /tmp/e2e_drift.md
+          cat /tmp/e2e_rls.txt
+          [ "$DIFF_RC" -eq 2 ]
+          [ "$RLS_RC" -eq 2 ]
+          grep -q "RLS-001" /tmp/e2e_rls.txt
+
+          # 6. Watch cold-start run through PgBouncer transaction pooler (exit 0)
+          DATABASE_URL="$POOLER_DSN" /tmp/pgseal watch --state /tmp/watch.json.gz --format text | tee /tmp/e2e_watch.txt
+
+          # 7. Secret-leak audit across all generated artifacts
+          if grep -rnE "RoPass!E2E99|S3cr3tCI!Password99" /tmp/e2e_doctor.json /tmp/schema.lock.json /tmp/e2e_clean.txt /tmp/e2e_drift.md /tmp/e2e_rls.txt /tmp/e2e_watch.txt; then
+            echo "FATAL: Secret leaked in output!"
+            exit 1
+          fi
+          echo "ALL LIVE CLI E2E ASSERTIONS PASSED (0 SECRET LEAKS)"
