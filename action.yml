@@ -1,0 +1,298 @@
+name: "pgseal"
+description: "Zero-data-access PostgreSQL schema drift, RLS exposure, SQL migration safety, and freshness guard"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Execution mode: drift | rls | check-sql | watch"
+    required: false
+    default: "drift"
+  dsn:
+    description: "PostgreSQL connection string (leave empty on fork PRs for a safe neutral skip)"
+    required: false
+    default: ""
+  baseline:
+    description: "Path to baseline schema lockfile"
+    required: false
+    default: ".pgseal/schema.lock.json"
+  migrations:
+    description: "Path(s) or glob to SQL migration files (used when mode=check-sql)"
+    required: false
+    default: "migrations"
+  state:
+    description: "Path to watch state file (used when mode=watch)"
+    required: false
+    default: ".pgseal/watch-state.json.gz"
+  fail-on:
+    description: "Failure threshold: breaking | warn | never"
+    required: false
+    default: "breaking"
+  perspective:
+    description: "Diff perspective: both | consumer | producer"
+    required: false
+    default: "both"
+  include-schemas:
+    description: "Comma-separated schemas to include"
+    required: false
+    default: ""
+  exclude-schemas:
+    description: "Comma-separated schemas to exclude"
+    required: false
+    default: ""
+  ignore-tables:
+    description: "Comma-separated table globs to ignore (schema.table)"
+    required: false
+    default: ""
+  tz:
+    description: "IANA timezone for watch mode seasonality"
+    required: false
+    default: "UTC"
+  max-staleness:
+    description: "Static max staleness duration for watch mode (e.g. 24h)"
+    required: false
+    default: ""
+  notify-slack:
+    description: "Optional Slack webhook URL for notifications"
+    required: false
+    default: ""
+  strict-notify:
+    description: "Exit 1 if webhook notification fails"
+    required: false
+    default: "false"
+  label:
+    description: "Optional environment label for reports"
+    required: false
+    default: ""
+  version:
+    description: "Pinned pgseal release version tag (e.g. v0.1.0)"
+    required: false
+    default: "v0.1.0"
+  comment-pr:
+    description: "Post or update sticky PR comment (<!-- pgseal -->)"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token for sticky PR comments"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: "pgseal exit code (0=clean/skip, 1=error, 2=drift/rls/sqlcheck, 3=freshness)"
+    value: ${{ steps.run.outputs.exit_code }}
+  skipped:
+    description: "true when skipped cleanly (e.g., fork PR without DB secret)"
+    value: ${{ steps.run.outputs.skipped }}
+  report-path:
+    description: "Path to rendered Markdown report file"
+    value: ${{ steps.run.outputs.report_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Mask secrets
+      shell: bash
+      env:
+        INPUT_DSN: ${{ inputs.dsn }}
+        INPUT_NOTIFY_SLACK: ${{ inputs.notify-slack }}
+      run: |
+        if [ -n "$INPUT_DSN" ]; then
+          echo "::add-mask::$INPUT_DSN"
+        fi
+        if [ -n "$INPUT_NOTIFY_SLACK" ]; then
+          echo "::add-mask::$INPUT_NOTIFY_SLACK"
+        fi
+
+    - name: Check fork PR skip condition
+      id: preflight
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_DSN: ${{ inputs.dsn }}
+      run: |
+        case "$INPUT_MODE" in
+          drift|rls|watch)
+            if [ -z "$INPUT_DSN" ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              {
+                echo "<!-- pgseal -->"
+                echo "### pgseal \`$INPUT_MODE\` — Skipped"
+                echo ""
+                echo "> **Neutral skip:** \`dsn\` secret is not available (common on fork pull requests)."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            ;;
+          check-sql)
+            ;;
+          *)
+            echo "::error::Unsupported pgseal mode '$INPUT_MODE' (valid: drift, rls, check-sql, watch)"
+            exit 1
+            ;;
+        esac
+        echo "skip=false" >> "$GITHUB_OUTPUT"
+
+    - name: Install pgseal binary with SHA256 verification
+      if: steps.preflight.outputs.skip != 'true'
+      id: install
+      shell: bash
+      env:
+        PGSEAL_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ -n "${PGSEAL_BIN:-}" ] && [ -x "${PGSEAL_BIN}" ]; then
+          echo "bin=${PGSEAL_BIN}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+          *) echo "::error::Unsupported architecture: $ARCH"; exit 1 ;;
+        esac
+
+        VER_NUM="${PGSEAL_VERSION#v}"
+        ARCHIVE="pgseal_${VER_NUM}_${OS}_${ARCH}.tar.gz"
+        BASE_URL="https://github.com/yun87457-web/pgseal/releases/download/${PGSEAL_VERSION}"
+        TMP_DIR=$(mktemp -d)
+
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+
+        (
+          cd "${TMP_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            grep "  ${ARCHIVE}$" checksums.txt | sha256sum -c -
+          elif command -v shasum >/dev/null 2>&1; then
+            grep "  ${ARCHIVE}$" checksums.txt | shasum -a 256 -c -
+          else
+            echo "::error::Neither sha256sum nor shasum found for checksum verification"
+            exit 1
+          fi
+        )
+
+        tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}" pgseal
+        chmod +x "${TMP_DIR}/pgseal"
+        echo "bin=${TMP_DIR}/pgseal" >> "$GITHUB_OUTPUT"
+
+    - name: Run pgseal
+      id: run
+      shell: bash
+      env:
+        PGSEAL_SKIP: ${{ steps.preflight.outputs.skip }}
+        PGSEAL_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_MODE: ${{ inputs.mode }}
+        DATABASE_URL: ${{ inputs.dsn }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_MIGRATIONS: ${{ inputs.migrations }}
+        INPUT_STATE: ${{ inputs.state }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_PERSPECTIVE: ${{ inputs.perspective }}
+        INPUT_INCLUDE_SCHEMAS: ${{ inputs.include-schemas }}
+        INPUT_EXCLUDE_SCHEMAS: ${{ inputs.exclude-schemas }}
+        INPUT_IGNORE_TABLES: ${{ inputs.ignore-tables }}
+        INPUT_TZ: ${{ inputs.tz }}
+        INPUT_MAX_STALENESS: ${{ inputs.max-staleness }}
+        INPUT_NOTIFY_SLACK: ${{ inputs.notify-slack }}
+        INPUT_STRICT_NOTIFY: ${{ inputs.strict-notify }}
+        INPUT_LABEL: ${{ inputs.label }}
+      run: |
+        set -uo pipefail
+        if [ "$PGSEAL_SKIP" = "true" ]; then
+          echo "skipped=true" >> "$GITHUB_OUTPUT"
+          echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          echo "report_path=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        REPORT_MD="${RUNNER_TEMP}/pgseal-report.md"
+        ARGS=()
+
+        case "$INPUT_MODE" in
+          drift)
+            ARGS+=(diff --baseline "$INPUT_BASELINE" --live --perspective "$INPUT_PERSPECTIVE" --fail-on "$INPUT_FAIL_ON")
+            ;;
+          rls)
+            ARGS+=(rls --live --fail-on "$INPUT_FAIL_ON")
+            if [ -f "$INPUT_BASELINE" ]; then
+              ARGS+=(--baseline "$INPUT_BASELINE")
+            fi
+            ;;
+          check-sql)
+            ARGS+=(check-sql --fail-on "$INPUT_FAIL_ON")
+            if [ -f "$INPUT_BASELINE" ]; then
+              ARGS+=(--baseline "$INPUT_BASELINE")
+            fi
+            ;;
+          watch)
+            ARGS+=(watch --state "$INPUT_STATE" --tz "$INPUT_TZ" --fail-on "$INPUT_FAIL_ON")
+            if [ -n "$INPUT_MAX_STALENESS" ]; then
+              ARGS+=(--max-staleness "$INPUT_MAX_STALENESS")
+            fi
+            ;;
+        esac
+
+        if [ -n "$INPUT_INCLUDE_SCHEMAS" ]; then ARGS+=(--include-schemas "$INPUT_INCLUDE_SCHEMAS"); fi
+        if [ -n "$INPUT_EXCLUDE_SCHEMAS" ]; then ARGS+=(--exclude-schemas "$INPUT_EXCLUDE_SCHEMAS"); fi
+        if [ -n "$INPUT_IGNORE_TABLES" ]; then ARGS+=(--ignore-tables "$INPUT_IGNORE_TABLES"); fi
+        if [ -n "$INPUT_NOTIFY_SLACK" ]; then ARGS+=(--notify-slack "$INPUT_NOTIFY_SLACK"); fi
+        if [ "$INPUT_STRICT_NOTIFY" = "true" ]; then ARGS+=(--strict-notify); fi
+        if [ -n "$INPUT_LABEL" ]; then ARGS+=(--label "$INPUT_LABEL"); fi
+
+        EXTRA_POS=()
+        if [ "$INPUT_MODE" = "check-sql" ]; then
+          EXTRA_POS+=("$INPUT_MIGRATIONS")
+        fi
+
+        set +e
+        "$PGSEAL_BIN" "${ARGS[@]}" --format md "${EXTRA_POS[@]}" > "$REPORT_MD"
+        CODE=$?
+        set -e
+
+        # Emit inline GitHub Actions annotations when check-sql or findings exist
+        if [ "$INPUT_MODE" = "check-sql" ]; then
+          "$PGSEAL_BIN" "${ARGS[@]}" --format github "${EXTRA_POS[@]}" || true
+        fi
+
+        if [ -s "$REPORT_MD" ]; then
+          cat "$REPORT_MD" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        echo "skipped=false" >> "$GITHUB_OUTPUT"
+        echo "exit_code=${CODE}" >> "$GITHUB_OUTPUT"
+        echo "report_path=${REPORT_MD}" >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Post or update sticky PR comment
+      if: inputs.comment-pr == 'true' && steps.run.outputs.skipped != 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPORT_PATH: ${{ steps.run.outputs.report_path }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        if [ ! -s "$REPORT_PATH" ] || [ -z "${GH_TOKEN:-}" ] || [ -z "${PR_NUMBER:-}" ]; then
+          exit 0
+        fi
+        EXISTING_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+          --jq '.[] | select(.body | contains("<!-- pgseal -->")) | .id' | head -n 1 || true)
+        if [ -n "$EXISTING_ID" ]; then
+          gh api --method PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+            -F "body=@${REPORT_PATH}" >/dev/null || echo "::warning::Unable to update sticky PR comment (check pull-requests: write permission)"
+        else
+          gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            -F "body=@${REPORT_PATH}" >/dev/null || echo "::warning::Unable to create sticky PR comment (check pull-requests: write permission)"
+        fi
+
+    - name: Propagate pgseal exit code
+      shell: bash
+      env:
+        EXIT_CODE: ${{ steps.run.outputs.exit_code }}
+      run: |
+        exit "${EXIT_CODE:-0}"

@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit Tests & Binary Size
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests (-race)
+        run: go test -race -shuffle=on -count=1 ./...
+
+      - name: Build static binary & verify size < 15MB
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/pgseal ./cmd/pgseal
+          SIZE=$(stat -c%s dist/pgseal)
+          echo "Binary size: ${SIZE} bytes"
+          if [ "$SIZE" -ge 15728640 ]; then
+            echo "::error::pgseal binary (${SIZE} bytes) exceeds 15MB budget (15728640 bytes)"
+            exit 1
+          fi
+
+  integration:
+    name: Integration (PG ${{ matrix.pg }} + PgBouncer)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["15", "16", "17"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg }}-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pgseal_ci_password
+          POSTGRES_DB: pgseal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d pgseal_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Start PgBouncer in transaction pool mode
+        run: |
+          docker run -d --name pgbouncer --network host \
+            -e DB_HOST=127.0.0.1 \
+            -e DB_PORT=5432 \
+            -e DB_USER=postgres \
+            -e DB_PASSWORD=pgseal_ci_password \
+            -e DB_NAME=pgseal_test \
+            -e LISTEN_PORT=6432 \
+            -e POOL_MODE=transaction \
+            -e AUTH_TYPE=plain \
+            -e IGNORE_STARTUP_PARAMETERS=extra_float_digits \
+            edoburu/pgbouncer:latest
+          for i in $(seq 1 15); do
+            if nc -z 127.0.0.1 6432; then break; fi
+            sleep 1
+          done
+
+      - name: Run integration suite
+        env:
+          PGSEAL_TEST_ADMIN_DSN: postgres://postgres:pgseal_ci_password@127.0.0.1:5432/pgseal_test?sslmode=disable
+          PGSEAL_TEST_PGBOUNCER_DSN: postgres://postgres:pgseal_ci_password@127.0.0.1:6432/pgseal_test?sslmode=disable
+        run: go test -tags=integration -race -v -count=1 ./test/integration/...
+
+  fuzz:
+    name: Fuzz (10s)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run FuzzDiffRandomSnaps (10s)
+        run: go test -fuzz=FuzzDiffRandomSnaps -fuzztime=10s ./internal/diff/...
+
+      - name: Run FuzzNormalizeExpr (10s)
+        run: go test -fuzz=FuzzNormalizeExpr -fuzztime=10s ./internal/rls/...
+
+  security:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install and run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
