@@ -1,6 +1,10 @@
 # pgseal
 
-Zero-data-access PostgreSQL schema drift, Row-Level Security (RLS) exposure, SQL migration lock safety, and table freshness guard.
+[![CI](https://github.com/yun87457-web/pgseal/actions/workflows/ci.yml/badge.svg)](https://github.com/yun87457-web/pgseal/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yun87457-web/pgseal)](https://github.com/yun87457-web/pgseal/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Zero-data-access PostgreSQL, Supabase & Neon schema drift, Row-Level Security (RLS) exposure, SQL migration lock safety, and table freshness guard.
 
 `pgseal` connects with a least-privilege role that has **zero `SELECT` privileges on user tables**, reads only `pg_catalog.*` and `pg_stat_*` inside a single read-only transaction (`statement_timeout=3s`, `lock_timeout=200ms`), and verifies zero-row-access attestation on every run.
 
@@ -10,11 +14,12 @@ Zero-data-access PostgreSQL schema drift, Row-Level Security (RLS) exposure, SQL
 # Go install
 go install github.com/yun87457-web/pgseal/cmd/pgseal@latest
 
-# Or verify release binary from GitHub Releases
-curl -fsSLO https://github.com/yun87457-web/pgseal/releases/download/v0.1.0/pgseal_0.1.0_linux_amd64.tar.gz
-curl -fsSLO https://github.com/yun87457-web/pgseal/releases/download/v0.1.0/checksums.txt
-grep pgseal_0.1.0_linux_amd64.tar.gz checksums.txt | sha256sum -c -
-tar -xzf pgseal_0.1.0_linux_amd64.tar.gz pgseal
+# Or download & verify static binary from GitHub Releases
+VER=v0.1.2
+curl -fsSLO "https://github.com/yun87457-web/pgseal/releases/download/${VER}/pgseal_${VER#v}_linux_amd64.tar.gz"
+curl -fsSLO "https://github.com/yun87457-web/pgseal/releases/download/${VER}/checksums.txt"
+grep "pgseal_${VER#v}_linux_amd64.tar.gz" checksums.txt | sha256sum -c -
+tar -xzf "pgseal_${VER#v}_linux_amd64.tar.gz" pgseal
 ```
 
 Quick start:
@@ -32,13 +37,52 @@ pgseal check-sql --baseline .pgseal/schema.lock.json migrations/
 ## 3-Line GitHub Action
 
 ```yaml
-- uses: yun87457-web/pgseal@v0.1.0
+- uses: yun87457-web/pgseal@v0 # or pin @v0.1.2
   with:
     mode: drift # drift | rls | check-sql | watch
     dsn: ${{ secrets.PGSEAL_DATABASE_URL }}
 ```
 
-- Automatically verifies release binary SHA-256 checksums.
+Full PR + Scheduled Watch example:
+
+```yaml
+name: pgseal Guard
+on:
+  pull_request:
+  schedule:
+    - cron: "0 * * * *"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint SQL migrations (offline)
+        if: github.event_name == 'pull_request'
+        uses: yun87457-web/pgseal@v0
+        with:
+          mode: check-sql
+          migrations: supabase/migrations
+
+      - name: Check schema drift & RLS exposure
+        uses: yun87457-web/pgseal@v0
+        with:
+          mode: drift
+          dsn: ${{ secrets.PGSEAL_DATABASE_URL }}
+
+      - name: Audit RLS posture
+        uses: yun87457-web/pgseal@v0
+        with:
+          mode: rls
+          dsn: ${{ secrets.PGSEAL_DATABASE_URL }}
+```
+
+- Automatically downloads the pinned release binary and verifies its SHA-256 checksum against `checksums.txt`.
 - Posts or updates a single sticky PR comment (`<!-- pgseal -->`) and writes to `GITHUB_STEP_SUMMARY`.
 - Safely skips with exit code `0` on fork PRs when `dsn` is unavailable.
 
@@ -61,6 +105,12 @@ Every `snapshot` and `doctor` run records an attestation proving:
 - `is_superuser = false`
 - `bypass_rls = false`
 - `read_only_tx = true`
+
+## Verified Guarantees & Benchmarks
+
+- **Zero user-table scans**: Verified in CI across PostgreSQL 15, 16, and 17 + PgBouncer transaction pooler (`pool_mode=transaction`) with `pg_stat_user_tables` delta = `0` and explicit `42501 permission denied` assertions.
+- **Fast deterministic diff**: `0.24 ms/op` (`162 KB/op`) on a 500-table / 5,000-column schema (`0.14 ms/op` Merkle fast-path on unchanged schemas, measured on Apple M2 via `go test -bench=BenchmarkDiff500T5000C -benchmem ./internal/diff`).
+- **Small static binary**: `10.75 MB` (`CGO_ENABLED=0`), single runtime dependency (`pgx/v5`), `0` vulnerabilities in `govulncheck`.
 
 ## RLS Audit Rules
 

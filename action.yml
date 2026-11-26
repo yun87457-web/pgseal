@@ -66,9 +66,9 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Pinned pgseal release version tag (e.g. v0.1.1)"
+    description: "Pinned pgseal release version tag (e.g. v0.1.2)"
     required: false
-    default: "v0.1.1"
+    default: "v0.1.2"
   comment-pr:
     description: "Post or update sticky PR comment (<!-- pgseal -->)"
     required: false
@@ -239,9 +239,11 @@ runs:
         if [ -n "$INPUT_INCLUDE_SCHEMAS" ]; then ARGS+=(--include-schemas "$INPUT_INCLUDE_SCHEMAS"); fi
         if [ -n "$INPUT_EXCLUDE_SCHEMAS" ]; then ARGS+=(--exclude-schemas "$INPUT_EXCLUDE_SCHEMAS"); fi
         if [ -n "$INPUT_IGNORE_TABLES" ]; then ARGS+=(--ignore-tables "$INPUT_IGNORE_TABLES"); fi
-        if [ -n "$INPUT_NOTIFY_SLACK" ]; then ARGS+=(--notify-slack "$INPUT_NOTIFY_SLACK"); fi
-        if [ "$INPUT_STRICT_NOTIFY" = "true" ]; then ARGS+=(--strict-notify); fi
         if [ -n "$INPUT_LABEL" ]; then ARGS+=(--label "$INPUT_LABEL"); fi
+
+        NOTIFY_ARGS=()
+        if [ -n "$INPUT_NOTIFY_SLACK" ]; then NOTIFY_ARGS+=(--notify-slack "$INPUT_NOTIFY_SLACK"); fi
+        if [ "$INPUT_STRICT_NOTIFY" = "true" ]; then NOTIFY_ARGS+=(--strict-notify); fi
 
         EXTRA_POS=()
         if [ "$INPUT_MODE" = "check-sql" ]; then
@@ -249,11 +251,11 @@ runs:
         fi
 
         set +e
-        "$PGSEAL_BIN" "${ARGS[@]}" --format md "${EXTRA_POS[@]}" > "$REPORT_MD"
+        "$PGSEAL_BIN" "${ARGS[@]}" "${NOTIFY_ARGS[@]}" --format md "${EXTRA_POS[@]}" > "$REPORT_MD"
         CODE=$?
         set -e
 
-        # Emit inline GitHub Actions annotations when check-sql or findings exist
+        # Emit inline GitHub Actions annotations when check-sql runs (without re-sending webhooks)
         if [ "$INPUT_MODE" = "check-sql" ]; then
           "$PGSEAL_BIN" "${ARGS[@]}" --format github "${EXTRA_POS[@]}" || true
         fi

@@ -227,3 +227,54 @@ jobs:
             exit 1
           fi
           echo "ALL LIVE CLI E2E ASSERTIONS PASSED (0 SECRET LEAKS)"
+
+  e2e-action:
+    name: Composite Action E2E (Fork Skip + check-sql)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache: true
+
+      - name: Build local binary for action smoke test
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/pgseal-action-bin ./cmd/pgseal
+
+      - name: Test neutral fork-PR skip (empty dsn)
+        id: fork_skip
+        uses: ./
+        with:
+          mode: drift
+          dsn: ""
+
+      - name: Assert fork skip outputs
+        run: |
+          [ "${{ steps.fork_skip.outputs.skipped }}" = "true" ]
+          [ "${{ steps.fork_skip.outputs.exit-code }}" = "0" ]
+
+      - name: Create sample safe migration and test action check-sql mode
+        run: |
+          mkdir -p /tmp/pgseal-migrations
+          cat <<'SQL' > /tmp/pgseal-migrations/001_safe.sql
+          SET lock_timeout = '2s';
+          CREATE TABLE public.audit_events (id bigint primary key);
+          ALTER TABLE public.audit_events ENABLE ROW LEVEL SECURITY;
+          CREATE POLICY tenant_only ON public.audit_events FOR SELECT TO authenticated USING (auth.uid() = id::text::uuid);
+          SQL
+
+      - name: Run composite action in check-sql mode
+        id: sql_check
+        uses: ./
+        env:
+          PGSEAL_BIN: /tmp/pgseal-action-bin
+        with:
+          mode: check-sql
+          migrations: /tmp/pgseal-migrations/001_safe.sql
+          comment-pr: "false"
+
+      - name: Assert check-sql action outputs
+        run: |
+          [ "${{ steps.sql_check.outputs.skipped }}" = "false" ]
+          [ "${{ steps.sql_check.outputs.exit-code }}" = "0" ]
+          [ -s "${{ steps.sql_check.outputs.report-path }}" ]
