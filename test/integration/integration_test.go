@@ -102,11 +102,12 @@ func TestZeroScan(t *testing.T) {
 	}
 	defer admin.Close(ctx)
 
-	// Force stats flush and read baseline scan counters.
+	// Force stats flush and clear backend stats snapshot for immediate PG15+ visibility.
 	readScans := func() (int64, int64) {
 		t.Helper()
-		// Wait briefly for stats collector visibility on PG15+.
-		time.Sleep(150 * time.Millisecond)
+		_, _ = admin.Exec(ctx, `SELECT pg_stat_force_next_flush()`)
+		_, _ = admin.Exec(ctx, `SELECT pg_stat_clear_snapshot()`)
+		time.Sleep(100 * time.Millisecond)
 		var seq, idx int64
 		err := admin.QueryRow(ctx,
 			`SELECT COALESCE(seq_scan, 0), COALESCE(idx_scan, 0)
@@ -120,14 +121,14 @@ func TestZeroScan(t *testing.T) {
 
 	beforeSeq, beforeIdx := readScans()
 
-	// Run catalog.Capture using least-privilege role.
+	// Run catalog.Capture using least-privilege role and close conn so backend flushes stats.
 	conn, err := sealpg.Open(ctx, roleDSN, sealpg.Options{ConnectTimeout: 10 * time.Second})
 	if err != nil {
 		t.Fatalf("open role conn: %v", err)
 	}
-	defer conn.Close(ctx)
 
 	snap, stats, err := catalog.Capture(ctx, conn, catalog.Options{IncludeSchemas: []string{"public"}})
+	_ = conn.Close(ctx)
 	if err != nil {
 		t.Fatalf("catalog.Capture: %v", err)
 	}
@@ -141,11 +142,18 @@ func TestZeroScan(t *testing.T) {
 			beforeSeq, beforeIdx, afterCaptureSeq, afterCaptureIdx)
 	}
 
-	// Negative control: verify an actual SELECT increments scan counters so the test is non-vacuous.
+	// Negative control: execute SELECT count(*) on a fresh connection and close it so stats flush immediately.
+	probe, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("negative control connect: %v", err)
+	}
 	var dummy int64
-	if err := admin.QueryRow(ctx, `SELECT count(*) FROM public.pgseal_it_users`).Scan(&dummy); err != nil {
+	if err := probe.QueryRow(ctx, `SELECT count(*) FROM public.pgseal_it_users`).Scan(&dummy); err != nil {
+		_ = probe.Close(ctx)
 		t.Fatalf("negative control SELECT: %v", err)
 	}
+	_ = probe.Close(ctx)
+
 	afterSelectSeq, afterSelectIdx := readScans()
 	if afterSelectSeq == afterCaptureSeq && afterSelectIdx == afterCaptureIdx {
 		t.Fatalf("negative control failed: SELECT count(*) did not increment seq_scan/idx_scan")
