@@ -302,3 +302,58 @@ func TestCheckSQLAndRLSAndWatchCLI(t *testing.T) {
 		t.Fatalf("expected watch state file to exist: %v", err)
 	}
 }
+
+func TestSnapshotFailClosedBaselineGuard(t *testing.T) {
+	tmp := t.TempDir()
+	basePath := filepath.Join(tmp, "schema.lock.json")
+
+	nonEmpty := makeSnap([]model.Column{{Name: "id", Type: "bigint", NotNull: true}}, true)
+	empty := &model.Snapshot{
+		SchemaVersion: model.SchemaVersion,
+		Meta:          nonEmpty.Meta,
+		Body:          model.SchemaBody{},
+	}
+	_ = empty.Canonicalize()
+
+	deps := Deps{
+		Capture: func(ctx context.Context, d string, po pgconn.Options, co catalog.Options) (*model.Snapshot, *model.StatsSample, error) {
+			return nonEmpty, &model.StatsSample{}, nil
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	code := Main([]string{"snapshot", "--dsn", "postgres://u:p@h/db", "--out", basePath}, nil, nil, &out, &errBuf, deps)
+	if code != ExitOK {
+		t.Fatalf("initial snapshot failed: code=%d err=%s", code, errBuf.String())
+	}
+
+	// Empty capture without --allow-empty must fail closed and preserve the existing baseline.
+	deps.Capture = func(ctx context.Context, d string, po pgconn.Options, co catalog.Options) (*model.Snapshot, *model.StatsSample, error) {
+		return empty, &model.StatsSample{}, nil
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Main([]string{"snapshot", "--dsn", "postgres://u:p@h/db", "--out", basePath}, nil, nil, &out, &errBuf, deps)
+	if code != ExitError {
+		t.Fatalf("expected ExitError when overwriting non-empty baseline with empty scan, got %d; out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "--allow-empty") {
+		t.Fatalf("expected error message mentioning --allow-empty, got: %s", errBuf.String())
+	}
+	preserved, err := ReadSnapshot(basePath)
+	if err != nil || len(preserved.Body.Tables) != 1 {
+		t.Fatalf("existing baseline was modified or corrupted: err=%v tables=%d", err, len(preserved.Body.Tables))
+	}
+
+	// Passing --allow-empty permits overwriting the non-empty baseline.
+	out.Reset()
+	errBuf.Reset()
+	code = Main([]string{"snapshot", "--dsn", "postgres://u:p@h/db", "--out", basePath, "--allow-empty"}, nil, nil, &out, &errBuf, deps)
+	if code != ExitOK {
+		t.Fatalf("expected ExitOK with --allow-empty, got %d; err=%s", code, errBuf.String())
+	}
+	overwritten, err := ReadSnapshot(basePath)
+	if err != nil || len(overwritten.Body.Tables) != 0 {
+		t.Fatalf("expected baseline overwritten with empty snapshot: err=%v tables=%d", err, len(overwritten.Body.Tables))
+	}
+}

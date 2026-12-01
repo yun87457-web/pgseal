@@ -67,6 +67,13 @@ func rcases() []rcase {
 		s.Body.Functions = []model.Function{f}
 		return s
 	}
+	fnOwnerSnap := func(owner string, superuser, bypassRLS bool, cfg []string, grants ...string) model.Snapshot {
+		s := fnSnap(true, cfg, grants...)
+		s.Body.Functions[0].Owner = owner
+		s.Body.Functions[0].OwnerSuperuser = superuser
+		s.Body.Functions[0].OwnerBypassRLS = bypassRLS
+		return s
+	}
 	return []rcase{
 		{name: "R01 RLS off with anon grant", after: snap(grant(tb("t", false), "anon")), want: []string{"RLS-001/EXPOSURE_CRITICAL/BREAKING"}},
 		{name: "R02 RLS off no grants", after: snap(tb("t", false))},
@@ -96,6 +103,11 @@ func rcases() []rcase {
 		{name: "R16 preexisting definer fn pinned", before: sp(fnSnap(true, []string{"search_path=\"\""}, "anon")), after: fnSnap(true, []string{"search_path=\"\""}, "anon"),
 			want: []string{"RLS-005/SECURITY_DEFINER_EXPOSED/WARN"}},
 		{name: "R16b definer fn not executable by anon ok", after: fnSnap(true, nil, "authenticated")},
+		{name: "R16c definer fn owned by bypassrls+superuser executable by authenticated", after: fnOwnerSnap("postgres", true, true, nil, "authenticated"),
+			want: []string{"RLS-005/SECURITY_DEFINER_BYPASSRLS/BREAKING", "RLS-005/SEARCH_PATH_UNPINNED/WARN"}},
+		{name: "R16d definer fn owned by bypassrls executable by public no duplicate unpinned", after: fnOwnerSnap("svc_owner", false, true, nil, "public"),
+			want: []string{"RLS-005/SECURITY_DEFINER_NEW/BREAKING", "RLS-005/SECURITY_DEFINER_BYPASSRLS/BREAKING", "RLS-005/SEARCH_PATH_UNPINNED/WARN"}},
+		{name: "R16e definer fn owned by regular role executable by authenticated ok", after: fnOwnerSnap("app_owner", false, false, nil, "authenticated")},
 		{name: "R17 ForceRLS off", before: sp(snap(with(tb("t", true, ownerPol(own)), func(t *model.Table) { t.ForceRLS = true }))),
 			after: snap(tb("t", true, ownerPol(own))), want: []string{"RLS-006/FORCE_RLS_DISABLED/WARN"}},
 		{name: "R18a policy expr changed", before: sp(snap(tb("t", true, ownerPol(own)))), after: snap(tb("t", true, ownerPol("(user_id IS NOT NULL)"))),

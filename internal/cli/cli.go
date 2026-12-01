@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -91,6 +92,7 @@ type commonFlags struct {
 	quiet          bool
 	role           string
 	db             string
+	allowEmpty     bool
 }
 
 // ComputeExitCode enforces frozen exit-code precedence: 1 > 2 > 3 > 0.
@@ -371,6 +373,20 @@ func Main(args []string, env map[string]string, stdin io.Reader, stdout, stderr 
 		if outPath == "-" {
 			_, _ = redOut.Write(raw)
 			return ExitOK
+		}
+		isEmpty := len(snap.Body.Tables) == 0 && len(snap.Body.Views) == 0 && len(snap.Body.Functions) == 0
+		if isEmpty && !cfg.allowEmpty {
+			if _, statErr := os.Lstat(outPath); statErr == nil {
+				prev, readErr := ReadSnapshot(outPath)
+				if readErr != nil {
+					fmt.Fprintf(redErr, "error: refusing to overwrite existing baseline %s with an empty scan (existing file unreadable: %s; pass --allow-empty to force)\n", outPath, reg.SanitizeError(readErr))
+					return ExitError
+				}
+				if len(prev.Body.Tables)+len(prev.Body.Views)+len(prev.Body.Functions) > 0 {
+					fmt.Fprintf(redErr, "error: refusing to overwrite non-empty baseline %s with an empty scan (0 tables/views/functions); pass --allow-empty to force\n", outPath)
+					return ExitError
+				}
+			}
 		}
 		if err := WriteFileAtomic(outPath, raw, 0o644); err != nil {
 			fmt.Fprintf(redErr, "error: write snapshot: %s\n", reg.SanitizeError(err))
@@ -677,6 +693,7 @@ func bindFlags(fs *flag.FlagSet) *commonFlags {
 	fs.BoolVar(&c.quiet, "quiet", false, "Suppress stdout report output")
 	fs.StringVar(&c.role, "role", "pgseal_ro", "Role name for 'init' SQL generation")
 	fs.StringVar(&c.db, "db", "postgres", "Database name for 'init' SQL generation")
+	fs.BoolVar(&c.allowEmpty, "allow-empty", false, "Allow snapshot to overwrite a non-empty baseline with an empty scan")
 	return c
 }
 

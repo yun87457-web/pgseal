@@ -654,7 +654,8 @@ func runAll(ctx context.Context, tx pgx.Tx, qs map[string]string, raw *rawCatalo
 		{qFunctions, func(r pgx.Rows) error {
 			var fn model.Function
 			var grants []string
-			if err := r.Scan(&fn.Schema, &fn.Name, &fn.IdentityArgs, &fn.Kind, &fn.SecurityDefiner, &fn.Volatile,
+			if err := r.Scan(&fn.Schema, &fn.Name, &fn.IdentityArgs, &fn.Kind, &fn.SecurityDefiner,
+				&fn.Owner, &fn.OwnerSuperuser, &fn.OwnerBypassRLS, &fn.Volatile,
 				&fn.Config, &fn.BodyHash, &grants); err != nil {
 				return err
 			}

@@ -196,6 +196,9 @@ type Function struct {
 	IdentityArgs    string   `json:"identity_args"`
 	Kind            string   `json:"kind"` // f, p, a, w
 	SecurityDefiner bool     `json:"security_definer"`
+	Owner           string   `json:"owner,omitempty"`
+	OwnerSuperuser  bool     `json:"owner_superuser,omitempty"`
+	OwnerBypassRLS  bool     `json:"owner_bypassrls,omitempty"`
 	Volatile        string   `json:"volatile"` // i, s, v
 	Config          []string `json:"config,omitempty"`
 	BodyHash        string   `json:"body_hash"`

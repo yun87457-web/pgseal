@@ -355,42 +355,80 @@ func (a *auditor) function(b, f *model.Function) {
 	if !f.SecurityDefiner {
 		return
 	}
-	var who []string
-	set := map[string]struct{}{}
+	var publicAnon []string
+	var apiAll []string
+	pubSet := map[string]struct{}{}
+	apiSet := map[string]struct{}{}
 	for _, g := range f.Grants {
 		w := strings.ToLower(g.Grantee)
-		if strings.EqualFold(g.Privilege, "EXECUTE") && (w == "public" || w == "anon") {
-			set[w] = struct{}{}
+		if !strings.EqualFold(g.Privilege, "EXECUTE") {
+			continue
+		}
+		switch w {
+		case "public", "anon":
+			pubSet[w] = struct{}{}
+			apiSet[w] = struct{}{}
+		case "authenticated":
+			apiSet[w] = struct{}{}
 		}
 	}
-	for k := range set {
-		who = append(who, k)
+	for k := range pubSet {
+		publicAnon = append(publicAnon, k)
 	}
-	if len(who) == 0 {
+	for k := range apiSet {
+		apiAll = append(apiAll, k)
+	}
+	if len(apiAll) == 0 {
 		return
 	}
-	sort.Strings(who)
+	sort.Strings(publicAnon)
+	sort.Strings(apiAll)
 	sig := f.Signature()
-	preexisting := false
-	if b != nil && b.SecurityDefiner {
-		for _, g := range b.Grants {
-			w := strings.ToLower(g.Grantee)
-			if strings.EqualFold(g.Privilege, "EXECUTE") && (w == "public" || w == "anon") {
-				preexisting = true
+	unpinnedAlerted := false
+	if len(publicAnon) > 0 {
+		preexisting := false
+		if b != nil && b.SecurityDefiner {
+			for _, g := range b.Grants {
+				w := strings.ToLower(g.Grantee)
+				if strings.EqualFold(g.Privilege, "EXECUTE") && (w == "public" || w == "anon") {
+					preexisting = true
+				}
 			}
 		}
+		sev := model.SeverityBreaking
+		kind := "SECURITY_DEFINER_NEW"
+		if preexisting {
+			sev, kind = model.SeverityWarn, "SECURITY_DEFINER_EXPOSED"
+		}
+		a.add("RLS-005", kind, sev, sig,
+			fmt.Sprintf("SECURITY DEFINER function %s is executable by %s and runs with its owner's privileges", sig, strings.Join(publicAnon, ", ")),
+			"", "security_definer=true", "REVOKE EXECUTE ... FROM PUBLIC, anon; or switch to SECURITY INVOKER.")
+		if !pinnedSearchPath(f.Config) {
+			a.add("RLS-005", "SEARCH_PATH_UNPINNED", model.SeverityWarn, sig,
+				fmt.Sprintf("SECURITY DEFINER function %s does not pin search_path: callers can hijack name resolution", sig),
+				"", "", "ALTER FUNCTION ... SET search_path = '' (and schema-qualify every reference).")
+			unpinnedAlerted = true
+		}
 	}
-	sev := model.SeverityBreaking
-	kind := "SECURITY_DEFINER_NEW"
-	if preexisting {
-		sev, kind = model.SeverityWarn, "SECURITY_DEFINER_EXPOSED"
-	}
-	a.add("RLS-005", kind, sev, sig,
-		fmt.Sprintf("SECURITY DEFINER function %s is executable by %s and runs with its owner's privileges", sig, strings.Join(who, ", ")),
-		"", "security_definer=true", "REVOKE EXECUTE ... FROM PUBLIC, anon; or switch to SECURITY INVOKER.")
-	if !pinnedSearchPath(f.Config) {
-		a.add("RLS-005", "SEARCH_PATH_UNPINNED", model.SeverityWarn, sig,
-			fmt.Sprintf("SECURITY DEFINER function %s does not pin search_path: callers can hijack name resolution", sig),
-			"", "", "ALTER FUNCTION ... SET search_path = '' (and schema-qualify every reference).")
+	if f.OwnerSuperuser || f.OwnerBypassRLS {
+		var privs []string
+		if f.OwnerSuperuser {
+			privs = append(privs, "SUPERUSER")
+		}
+		if f.OwnerBypassRLS {
+			privs = append(privs, "BYPASSRLS")
+		}
+		owner := f.Owner
+		if owner == "" {
+			owner = "owner"
+		}
+		a.add("RLS-005", "SECURITY_DEFINER_BYPASSRLS", model.SeverityBreaking, sig,
+			fmt.Sprintf("SECURITY DEFINER function %s is owned by %s (%s) and executable by %s: it bypasses RLS on underlying tables", sig, owner, strings.Join(privs, "+"), strings.Join(apiAll, ", ")),
+			"", "owner_bypassrls=true", "Change function owner to a NOBYPASSRLS, NOSUPERUSER role, revoke EXECUTE from API roles, or switch to SECURITY INVOKER.")
+		if !unpinnedAlerted && !pinnedSearchPath(f.Config) {
+			a.add("RLS-005", "SEARCH_PATH_UNPINNED", model.SeverityWarn, sig,
+				fmt.Sprintf("SECURITY DEFINER function %s does not pin search_path: callers can hijack name resolution", sig),
+				"", "", "ALTER FUNCTION ... SET search_path = '' (and schema-qualify every reference).")
+		}
 	}
 }
