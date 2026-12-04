@@ -93,6 +93,7 @@ type commonFlags struct {
 	role           string
 	db             string
 	allowEmpty     bool
+	allowShrink    bool
 }
 
 // ComputeExitCode enforces frozen exit-code precedence: 1 > 2 > 3 > 0.
@@ -375,16 +376,24 @@ func Main(args []string, env map[string]string, stdin io.Reader, stdout, stderr 
 			return ExitOK
 		}
 		isEmpty := len(snap.Body.Tables) == 0 && len(snap.Body.Views) == 0 && len(snap.Body.Functions) == 0
-		if isEmpty && !cfg.allowEmpty {
+		if !cfg.allowEmpty || !cfg.allowShrink {
 			if _, statErr := os.Lstat(outPath); statErr == nil {
 				prev, readErr := ReadSnapshot(outPath)
-				if readErr != nil {
-					fmt.Fprintf(redErr, "error: refusing to overwrite existing baseline %s with an empty scan (existing file unreadable: %s; pass --allow-empty to force)\n", outPath, reg.SanitizeError(readErr))
-					return ExitError
+				if isEmpty && !cfg.allowEmpty {
+					if readErr != nil {
+						fmt.Fprintf(redErr, "error: refusing to overwrite existing baseline %s with an empty scan (existing file unreadable: %s; pass --allow-empty to force)\n", outPath, reg.SanitizeError(readErr))
+						return ExitError
+					}
+					if len(prev.Body.Tables)+len(prev.Body.Views)+len(prev.Body.Functions) > 0 {
+						fmt.Fprintf(redErr, "error: refusing to overwrite non-empty baseline %s with an empty scan (0 tables/views/functions); pass --allow-empty to force\n", outPath)
+						return ExitError
+					}
 				}
-				if len(prev.Body.Tables)+len(prev.Body.Views)+len(prev.Body.Functions) > 0 {
-					fmt.Fprintf(redErr, "error: refusing to overwrite non-empty baseline %s with an empty scan (0 tables/views/functions); pass --allow-empty to force\n", outPath)
-					return ExitError
+				if !cfg.allowShrink && !(isEmpty && cfg.allowEmpty) && readErr == nil {
+					if missing := missingNamespaces(prev.EffectiveNamespaces(), snap.EffectiveNamespaces()); len(missing) > 0 {
+						fmt.Fprintf(redErr, "error: refusing to overwrite baseline %s because scanned namespace set shrank (missing: %s); pass --allow-shrink to force\n", outPath, strings.Join(missing, ", "))
+						return ExitError
+					}
 				}
 			}
 		}
@@ -694,6 +703,7 @@ func bindFlags(fs *flag.FlagSet) *commonFlags {
 	fs.StringVar(&c.role, "role", "pgseal_ro", "Role name for 'init' SQL generation")
 	fs.StringVar(&c.db, "db", "postgres", "Database name for 'init' SQL generation")
 	fs.BoolVar(&c.allowEmpty, "allow-empty", false, "Allow snapshot to overwrite a non-empty baseline with an empty scan")
+	fs.BoolVar(&c.allowShrink, "allow-shrink", false, "Allow snapshot to overwrite a baseline when previously scanned namespaces disappear")
 	return c
 }
 
@@ -748,6 +758,23 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+func missingNamespaces(prev, next []string) []string {
+	if len(prev) == 0 {
+		return nil
+	}
+	nextSet := make(map[string]struct{}, len(next))
+	for _, ns := range next {
+		nextSet[ns] = struct{}{}
+	}
+	var missing []string
+	for _, ns := range prev {
+		if _, ok := nextSet[ns]; !ok {
+			missing = append(missing, ns)
+		}
+	}
+	return missing
 }
 
 func emitGHAAddMask(rawOut io.Writer, secret string) {

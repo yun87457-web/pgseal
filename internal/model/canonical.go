@@ -18,6 +18,9 @@ func (s *Snapshot) Canonicalize() error {
 	}
 
 	sortBody(&s.Body)
+	if len(s.Meta.ScannedNamespaces) > 0 {
+		s.Meta.ScannedNamespaces = dedupeSortedStrings(s.Meta.ScannedNamespaces)
+	}
 
 	s.TableHashes = make(map[string]string, len(s.Body.Tables))
 	schemaGroups := make(map[string][]string)
@@ -201,4 +204,46 @@ func sortGrants(grants []Grant) {
 		}
 		return grants[i].Privilege < grants[j].Privilege
 	})
+}
+
+// EffectiveNamespaces returns the sorted, deduplicated set of namespaces covered by this snapshot.
+// It uses Meta.ScannedNamespaces when populated and falls back to schemas observed in Body for legacy lockfiles.
+func (s Snapshot) EffectiveNamespaces() []string {
+	if len(s.Meta.ScannedNamespaces) > 0 {
+		return dedupeSortedStrings(s.Meta.ScannedNamespaces)
+	}
+	var all []string
+	for _, t := range s.Body.Tables {
+		all = append(all, t.Schema)
+	}
+	for _, v := range s.Body.Views {
+		all = append(all, v.Schema)
+	}
+	for _, e := range s.Body.Enums {
+		all = append(all, e.Schema)
+	}
+	for _, f := range s.Body.Functions {
+		all = append(all, f.Schema)
+	}
+	return dedupeSortedStrings(all)
+}
+
+func dedupeSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }

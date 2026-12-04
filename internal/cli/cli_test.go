@@ -357,3 +357,106 @@ func TestSnapshotFailClosedBaselineGuard(t *testing.T) {
 		t.Fatalf("expected baseline overwritten with empty snapshot: err=%v tables=%d", err, len(overwritten.Body.Tables))
 	}
 }
+
+func TestSnapshotRefusesNamespaceShrinkUnlessAllowed(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "schema.lock.json")
+
+	// 1) Write baseline covering ["app", "public"] (with explicit ScannedNamespaces).
+	full := &model.Snapshot{
+		Meta: model.SnapshotMeta{
+			ScannedNamespaces: []string{"app", "public"},
+		},
+		Body: model.SchemaBody{
+			Tables: []model.Table{
+				{Schema: "app", Name: "orders", RelKind: "r"},
+				{Schema: "public", Name: "users", RelKind: "r"},
+			},
+		},
+	}
+	raw, err := full.MarshalCanonical()
+	if err != nil {
+		t.Fatalf("marshal baseline: %v", err)
+	}
+	if err := WriteFileAtomic(basePath, raw, 0o644); err != nil {
+		t.Fatalf("write baseline: %v", err)
+	}
+
+	// Non-empty partial capture missing "app".
+	partial := &model.Snapshot{
+		Meta: model.SnapshotMeta{
+			ScannedNamespaces: []string{"public"},
+		},
+		Body: model.SchemaBody{
+			Tables: []model.Table{
+				{Schema: "public", Name: "users", RelKind: "r"},
+			},
+		},
+	}
+	deps := Deps{
+		Capture: func(_ context.Context, _ string, _ pgconn.Options, _ catalog.Options) (*model.Snapshot, *model.StatsSample, error) {
+			cp := *partial
+			return &cp, &model.StatsSample{}, nil
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC) },
+	}
+
+	// Default invocation must fail closed and preserve baseline.
+	var out, errBuf bytes.Buffer
+	code := Main([]string{"snapshot", "--dsn", "postgres://u:p@h/db", "--out", basePath}, nil, nil, &out, &errBuf, deps)
+	if code != ExitError {
+		t.Fatalf("expected ExitError on namespace shrink, got %d; out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "app") || !strings.Contains(errBuf.String(), "--allow-shrink") {
+		t.Fatalf("expected missing namespace and --allow-shrink hint, got: %s", errBuf.String())
+	}
+	stillThere, err := ReadSnapshot(basePath)
+	if err != nil || len(stillThere.Body.Tables) != 2 {
+		t.Fatalf("expected baseline preserved after shrink refusal: err=%v tables=%d", err, len(stillThere.Body.Tables))
+	}
+
+	// Legacy baseline (no Meta.ScannedNamespaces) must still be protected via Body fallback.
+	legacyPath := filepath.Join(dir, "legacy.lock.json")
+	legacy := &model.Snapshot{
+		Body: model.SchemaBody{
+			Tables: []model.Table{
+				{Schema: "app", Name: "orders", RelKind: "r"},
+				{Schema: "public", Name: "users", RelKind: "r"},
+			},
+		},
+	}
+	legacyRaw, _ := legacy.MarshalCanonical()
+	if err := WriteFileAtomic(legacyPath, legacyRaw, 0o644); err != nil {
+		t.Fatalf("write legacy baseline: %v", err)
+	}
+	errBuf.Reset()
+	code = Main([]string{"snapshot", "--dsn", "postgres://u:p@h/db", "--out", legacyPath}, nil, nil, &out, &errBuf, deps)
+	if code != ExitError {
+		t.Fatalf("expected ExitError on legacy baseline namespace shrink, got %d; err=%s", code, errBuf.String())
+	}
+
+	// Explicit --allow-shrink permits overwrite.
+	errBuf.Reset()
+	code = Main([]string{"snapshot", "--dsn", "postgres://u:p@h/db", "--out", basePath, "--allow-shrink"}, nil, nil, &out, &errBuf, deps)
+	if code != ExitOK {
+		t.Fatalf("expected ExitOK with --allow-shrink, got %d; err=%s", code, errBuf.String())
+	}
+	updated, err := ReadSnapshot(basePath)
+	if err != nil || len(updated.Body.Tables) != 1 || len(updated.Meta.ScannedNamespaces) != 1 || updated.Meta.ScannedNamespaces[0] != "public" {
+		t.Fatalf("expected baseline updated after --allow-shrink: err=%v tables=%d ns=%v", err, len(updated.Body.Tables), updated.Meta.ScannedNamespaces)
+	}
+
+	// Expanding namespace set (["public"] -> ["app", "public"]) succeeds without --allow-shrink.
+	expandDeps := Deps{
+		Capture: func(_ context.Context, _ string, _ pgconn.Options, _ catalog.Options) (*model.Snapshot, *model.StatsSample, error) {
+			cp := *full
+			return &cp, &model.StatsSample{}, nil
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC) },
+	}
+	errBuf.Reset()
+	code = Main([]string{"snapshot", "--dsn", "postgres://u:p@h/db", "--out", basePath}, nil, nil, &out, &errBuf, expandDeps)
+	if code != ExitOK {
+		t.Fatalf("expected ExitOK on namespace expansion, got %d; err=%s", code, errBuf.String())
+	}
+}

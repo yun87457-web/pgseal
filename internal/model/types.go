@@ -52,9 +52,10 @@ type SnapshotMeta struct {
 	PostmasterStart time.Time   `json:"postmaster_start_time,omitempty"`
 	StatsReset      *time.Time  `json:"stats_reset,omitempty"`
 	BlockSize       int         `json:"block_size"`
-	Provider        string      `json:"provider,omitempty"`
-	Label           string      `json:"label,omitempty"`
-	Attestation     Attestation `json:"attestation"`
+	Provider          string      `json:"provider,omitempty"`
+	Label             string      `json:"label,omitempty"`
+	ScannedNamespaces []string    `json:"scanned_namespaces,omitempty"`
+	Attestation       Attestation `json:"attestation"`
 }
 
 // Snapshot is the deterministic schema lockfile (.pgseal/schema.lock.json).

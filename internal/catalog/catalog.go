@@ -280,11 +280,12 @@ func renderAll(f schemaFilter) (map[string]string, error) {
 // ---------------------------------------------------------------------------
 
 type envRow struct {
-	ServerVersion   int
-	InRecovery      bool
-	PostmasterStart time.Time
-	StatsReset      *time.Time
-	BlockSize       int
+	ServerVersion     int
+	InRecovery        bool
+	PostmasterStart   time.Time
+	StatsReset        *time.Time
+	BlockSize         int
+	ScannedNamespaces []string
 }
 
 type relRow struct {
@@ -503,6 +504,33 @@ func assemble(raw *rawCatalog, f schemaFilter, label string, capturedAt time.Tim
 	}
 	snap.Body.Functions = funcs
 
+	nsSet := make(map[string]struct{}, len(raw.Env.ScannedNamespaces))
+	for _, ns := range raw.Env.ScannedNamespaces {
+		if f.allows(ns) {
+			nsSet[ns] = struct{}{}
+		}
+	}
+	for _, t := range snap.Body.Tables {
+		nsSet[t.Schema] = struct{}{}
+	}
+	for _, v := range snap.Body.Views {
+		nsSet[v.Schema] = struct{}{}
+	}
+	for _, e := range snap.Body.Enums {
+		nsSet[e.Schema] = struct{}{}
+	}
+	for _, fn := range snap.Body.Functions {
+		nsSet[fn.Schema] = struct{}{}
+	}
+	if len(nsSet) > 0 {
+		scanned := make([]string, 0, len(nsSet))
+		for ns := range nsSet {
+			scanned = append(scanned, ns)
+		}
+		sort.Strings(scanned)
+		snap.Meta.ScannedNamespaces = scanned
+	}
+
 	if err := snap.Canonicalize(); err != nil {
 		return nil, nil, fmt.Errorf("catalog: canonicalize: %w", err)
 	}
@@ -596,7 +624,7 @@ func runAll(ctx context.Context, tx pgx.Tx, qs map[string]string, raw *rawCatalo
 	}{
 		{qEnv, func(r pgx.Rows) error {
 			e := &raw.Env
-			return r.Scan(&e.ServerVersion, &e.InRecovery, &e.PostmasterStart, &e.StatsReset, &e.BlockSize)
+			return r.Scan(&e.ServerVersion, &e.InRecovery, &e.PostmasterStart, &e.StatsReset, &e.BlockSize, &e.ScannedNamespaces)
 		}},
 		{qRelations, func(r pgx.Rows) error {
 			var rr relRow
